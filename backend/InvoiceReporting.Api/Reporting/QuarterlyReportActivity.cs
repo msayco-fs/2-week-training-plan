@@ -33,6 +33,9 @@ public sealed class HangfireQuarterlyReportActivity(JobStorage storage) : IQuart
     private const int PageSize = 500;
 
     // Only these jobs write report temp files. Email jobs are not waited for.
+    // They wait in ReportQueue, so only that queue is read, not every queued job.
+    // Hangfire cannot filter the processing and scheduled lists by queue; both
+    // are short (at most one job per worker, plus jobs waiting for a retry).
     private static readonly Type[] ReportJobTypes = [typeof(QuarterlyReportScheduler), typeof(QuarterlyReportJob)];
 
     public bool HasPendingReportWork()
@@ -41,8 +44,7 @@ public sealed class HangfireQuarterlyReportActivity(JobStorage storage) : IQuart
 
         return AnyReportJob(from => monitoring.ProcessingJobs(from, PageSize), dto => dto.Job, monitoring.ProcessingCount())
             || AnyReportJob(from => monitoring.ScheduledJobs(from, PageSize), dto => dto.Job, monitoring.ScheduledCount())
-            || monitoring.Queues().Any(queue =>
-                AnyReportJob(from => monitoring.EnqueuedJobs(queue.Name, from, PageSize), dto => dto.Job, queue.Length));
+            || AnyReportJob(from => monitoring.EnqueuedJobs(ReportQueue.Name, from, PageSize), dto => dto.Job, monitoring.EnqueuedCount(ReportQueue.Name));
     }
 
     public QuarterlyReportRun? FindRun(string jobId)

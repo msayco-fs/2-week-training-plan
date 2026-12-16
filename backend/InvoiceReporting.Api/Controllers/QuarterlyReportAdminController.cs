@@ -28,7 +28,8 @@ public sealed class QuarterlyReportAdminController(
     IAuditLogRepository auditLogs,
     IBackgroundJobClient jobs,
     IQuarterlyReportActivity reportActivity,
-    TimeProvider timeProvider) : ControllerBase
+    TimeProvider timeProvider,
+    ILogger<QuarterlyReportAdminController> logger) : ControllerBase
 {
     // Wide enough for any real report, narrow enough that DateOnly never overflows.
     private const int MinYear = 2000;
@@ -43,7 +44,7 @@ public sealed class QuarterlyReportAdminController(
     /// <param name="year">Report year.</param>
     /// <param name="quarter">Quarter number, 1 to 4.</param>
     /// <param name="dealerId">Key of the tenant to report on. Required.</param>
-    /// <param name="cancellationToken">Request cancellation; it does not stop a job already queued.</param>
+    /// <param name="cancellationToken">Request cancellation, checked until the job is queued.</param>
     [HttpPost("{year:int}/{quarter:int}")]
     [ProducesResponseType<QuarterlyReportTriggerResponse>(StatusCodes.Status202Accepted)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
@@ -72,23 +73,38 @@ public sealed class QuarterlyReportAdminController(
         }
 
         var reportingQuarter = new ReportingQuarter(year, quarter);
+        var tenantId = tenant!.Id;
 
-        // Records who asked, before queuing, so a run that later fails is
-        // still traceable to the administrator.
-        await auditLogs.AddAsync(new AuditLog
-        {
-            TenantId = tenant!.Id,
-            Action = AuditActions.TriggerQuarterlyInvoiceReport,
-            Detail = reportingQuarter.ToString(),
-            ActorSubject = User.FindFirstValue(ClaimTypes.NameIdentifier),
-            OccurredAtUtc = timeProvider.GetUtcNow(),
-        }, cancellationToken);
-
-        // Not cancelled from here on: the trigger is audited, so the run must be
-        // queued. CancellationToken.None is a placeholder: Hangfire passes its
-        // shutdown token when the job runs.
+        // CancellationToken.None is a placeholder: Hangfire passes its shutdown
+        // token when the job runs.
         var jobId = jobs.Enqueue<QuarterlyReportJob>(job =>
-            job.RunAsync(tenant.Id, year, quarter, CancellationToken.None));
+            job.RunAsync(tenantId, year, quarter, CancellationToken.None));
+
+        // Audited after queuing so the entry names the job and a request that
+        // fails to queue leaves no entry for a run that never existed. Not
+        // cancelled with the request: the run is already queued and must be traceable.
+        // If the audit save fails the caller gets a 500, but the job is already
+        // queued and will run. The failure is logged with the job id so the
+        // run can still be traced. A retry queues a second job, which the
+        // audit check in the job makes harmless.
+        try
+        {
+            await auditLogs.AddAsync(new AuditLog
+            {
+                TenantId = tenantId,
+                Action = AuditActions.TriggerQuarterlyInvoiceReport,
+                Detail = $"{reportingQuarter} job {jobId}",
+                ActorSubject = User.FindFirstValue(ClaimTypes.NameIdentifier),
+                OccurredAtUtc = timeProvider.GetUtcNow(),
+            }, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex,
+                "Quarterly report {Quarter} for tenant {TenantId} was queued as job {JobId} by {Actor} but the audit entry was not saved",
+                reportingQuarter, tenantId, jobId, User.FindFirstValue(ClaimTypes.NameIdentifier));
+            throw;
+        }
 
         return AcceptedAtAction(
             nameof(GetRun),

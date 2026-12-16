@@ -14,6 +14,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 
 namespace InvoiceReporting.Api.Tests.Integration;
 
@@ -116,7 +117,46 @@ public sealed class QuarterlyReportTriggerEndpointTests : IClassFixture<InvoiceR
         var trigger = Assert.Single(await AuditsBySubjectAsync(subject));
         Assert.Equal(AuditActions.TriggerQuarterlyInvoiceReport, trigger.Action);
         Assert.Equal(tenantId, trigger.TenantId);
-        Assert.Equal("2018-Q2", trigger.Detail);
+        Assert.Equal($"2018-Q2 job {body.JobId}", trigger.Detail);
+    }
+
+    /// <summary>
+    /// The audit save fails after the job is queued. The caller gets a 500, and
+    /// the lost entry is logged with the job id so the queued run can be traced.
+    /// </summary>
+    [Fact]
+    public async Task Trigger_WhenTheAuditSaveFailsAfterQueuing_Returns500_AndLogsTheJobId()
+    {
+        var logger = new CapturingLogger<QuarterlyReportAdminController>();
+        using var app = _app.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.RemoveAll<IAuditLogRepository>();
+            services.AddScoped<IAuditLogRepository, ThrowingAuditLogRepository>();
+            services.AddSingleton<ILogger<QuarterlyReportAdminController>>(logger);
+        }));
+        using var client = app.CreateClient();
+
+        // The test server rethrows an unhandled exception to the caller; a
+        // real host turns it into a 500.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => client.SendAsync(
+            Trigger(2018, 3, TestData.TenantAKey, HttpRequestBuilder.NewSubject(), roles: AppRoles.PlatformAdmin)));
+
+        var queued = Assert.Single(_jobs.Created);
+        Assert.Equal(typeof(QuarterlyReportJob), queued.Type);
+        var error = Assert.Single(logger.Entries, e => e.Level == LogLevel.Error);
+        Assert.Equal("1", error.State["JobId"]);
+    }
+
+    private sealed class ThrowingAuditLogRepository : IAuditLogRepository
+    {
+        public Task<bool> ExistsAsync(int tenantId, string action, string detail, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("Database unavailable.");
+
+        public Task AddAsync(AuditLog entry, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("Database unavailable.");
+
+        public Task<bool> TryAddUniqueAsync(AuditLog entry, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("Database unavailable.");
     }
 
     [Fact]

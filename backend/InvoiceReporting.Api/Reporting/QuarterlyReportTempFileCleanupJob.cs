@@ -23,6 +23,7 @@ public sealed class QuarterlyReportTempFileCleanupJob(
     /// <summary>How long after the scheduler run the cleanup keeps waiting before it gives up.</summary>
     public static readonly TimeSpan MaxWait = TimeSpan.FromHours(24);
 
+    [Queue(ReportQueue.Name)]
     // Not retried: a failed cleanup is harmless, and the next quarter's run tries again.
     [AutomaticRetry(Attempts = 0)]
     public void Run(DateTimeOffset giveUpAtUtc, CancellationToken cancellationToken)

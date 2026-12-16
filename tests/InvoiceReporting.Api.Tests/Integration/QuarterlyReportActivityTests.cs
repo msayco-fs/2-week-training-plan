@@ -29,6 +29,25 @@ public sealed class QuarterlyReportActivityTests
         Assert.False(Activity.HasPendingReportWork());
     }
 
+    /// <summary>
+    /// The server only works the queues it is told about, so a report job on a
+    /// queue the server ignores would never run.
+    /// </summary>
+    [Fact]
+    public void ReportJobs_AreQueuedOnTheReportQueue_AndEmailJobsOnDefault()
+    {
+        Client.Enqueue<QuarterlyReportJob>(job => job.RunAsync(1, 2026, 1, CancellationToken.None));
+        Client.Enqueue<QuarterlyReportScheduler>(job => job.QueueAllTenantsAsync(CancellationToken.None));
+        Client.Enqueue<QuarterlyReportTempFileCleanupJob>(job => job.Run(DateTimeOffset.UtcNow, CancellationToken.None));
+        Client.Enqueue<QuarterlyReportEmailJob>(job => job.QueueRecipientsAsync(1, 2026, 1, CancellationToken.None));
+
+        var monitoring = _storage.GetMonitoringApi();
+        Assert.Equal(3, monitoring.EnqueuedCount(ReportQueue.Name));
+        Assert.Equal(1, monitoring.EnqueuedCount(EnqueuedState.DefaultQueue));
+        Assert.Contains(EnqueuedState.DefaultQueue, ReportQueue.ServerQueues);
+        Assert.Contains(ReportQueue.Name, ReportQueue.ServerQueues);
+    }
+
     [Fact]
     public void HasPendingReportWork_WithAReportJobQueued_IsTrue()
     {

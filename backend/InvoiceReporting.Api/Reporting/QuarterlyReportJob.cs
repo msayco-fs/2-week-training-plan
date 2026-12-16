@@ -26,6 +26,7 @@ public sealed class QuarterlyReportJob(
     IBackgroundJobClient jobs,
     ILogger<QuarterlyReportJob> logger)
 {
+    [Queue(ReportQueue.Name)]
     [AutomaticRetry(Attempts = 3)]
     public async Task<QuarterlyReportRunResult> RunAsync(int tenantId, int year, int quarterNumber, CancellationToken cancellationToken)
     {

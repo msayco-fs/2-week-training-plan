@@ -18,6 +18,7 @@ public sealed class QuarterlyReportScheduler(
     /// <summary>00:00 UTC on 1 January, 1 April, 1 July and 1 October.</summary>
     public const string CronExpression = "0 0 1 1,4,7,10 *";
 
+    [Queue(ReportQueue.Name)]
     // Stops a manual "Trigger now" from queuing every tenant twice while the
     // scheduled run is still going.
     [DisableConcurrentExecution(timeoutInSeconds: 600)]
