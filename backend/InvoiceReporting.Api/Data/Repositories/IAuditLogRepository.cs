@@ -9,6 +9,9 @@ public interface IAuditLogRepository
     /// <summary>Adds the entry and saves it immediately.</summary>
     Task AddAsync(AuditLog entry, CancellationToken cancellationToken);
 
+    /// <summary>Replaces the saved entry's detail and saves it immediately.</summary>
+    Task SetDetailAsync(long id, string detail, CancellationToken cancellationToken);
+
     /// <summary>
     /// Adds an entry that a unique index allows only once (see
     /// <c>IX_AuditLogs_QuarterlyReportGenerated</c>). Returns false, without

@@ -385,6 +385,12 @@ public sealed class QuarterlyReportJobTests(InvoiceReportApiFactory factory)
             return inner.AddAsync(entry, cancellationToken);
         }
 
+        public Task SetDetailAsync(long id, string detail, CancellationToken cancellationToken)
+        {
+            Tokens.Add(cancellationToken);
+            return inner.SetDetailAsync(id, detail, cancellationToken);
+        }
+
         public Task<bool> TryAddUniqueAsync(Domain.AuditLog entry, CancellationToken cancellationToken)
         {
             Tokens.Add(cancellationToken);

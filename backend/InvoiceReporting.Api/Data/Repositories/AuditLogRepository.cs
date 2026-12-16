@@ -17,6 +17,11 @@ public sealed class AuditLogRepository(ReportingDbContext db, ILogger<AuditLogRe
         await db.SaveChangesAsync(cancellationToken);
     }
 
+    public Task SetDetailAsync(long id, string detail, CancellationToken cancellationToken) =>
+        db.AuditLogs
+            .Where(a => a.Id == id)
+            .ExecuteUpdateAsync(s => s.SetProperty(a => a.Detail, detail), cancellationToken);
+
     public async Task<bool> TryAddUniqueAsync(AuditLog entry, CancellationToken cancellationToken)
     {
         db.AuditLogs.Add(entry);

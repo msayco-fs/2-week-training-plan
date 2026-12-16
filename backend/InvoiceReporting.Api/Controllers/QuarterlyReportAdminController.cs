@@ -75,41 +75,83 @@ public sealed class QuarterlyReportAdminController(
         var reportingQuarter = new ReportingQuarter(year, quarter);
         var tenantId = tenant!.Id;
 
-        // CancellationToken.None is a placeholder: Hangfire passes its shutdown
-        // token when the job runs.
-        var jobId = jobs.Enqueue<QuarterlyReportJob>(job =>
-            job.RunAsync(tenantId, year, quarter, CancellationToken.None));
+        var actor = User.FindFirstValue(ClaimTypes.NameIdentifier);
 
-        // Audited after queuing so the entry names the job and a request that
-        // fails to queue leaves no entry for a run that never existed. Not
-        // cancelled with the request: the run is already queued and must be traceable.
-        // If the audit save fails the caller gets a 500, but the job is already
-        // queued and will run. The failure is logged with the job id so the
-        // run can still be traced. A retry queues a second job, which the
-        // audit check in the job makes harmless.
+        // Audited first: a privileged action must not run without a record. The
+        // job does not exist yet, so the entry names the quarter only; the job
+        // id is added to it once the job is queued.
+        var audit = NewAudit(
+            tenantId, AuditActions.TriggerQuarterlyInvoiceReport, reportingQuarter.ToString(), actor);
+        await auditLogs.AddAsync(audit, cancellationToken);
+
+        string jobId;
         try
         {
-            await auditLogs.AddAsync(new AuditLog
-            {
-                TenantId = tenantId,
-                Action = AuditActions.TriggerQuarterlyInvoiceReport,
-                Detail = $"{reportingQuarter} job {jobId}",
-                ActorSubject = User.FindFirstValue(ClaimTypes.NameIdentifier),
-                OccurredAtUtc = timeProvider.GetUtcNow(),
-            }, CancellationToken.None);
+            // CancellationToken.None is a placeholder: Hangfire passes its
+            // shutdown token when the job runs.
+            jobId = jobs.Enqueue<QuarterlyReportJob>(job =>
+                job.RunAsync(tenantId, year, quarter, CancellationToken.None));
+        }
+        catch (Exception ex)
+        {
+            // The entry above names a run that was never queued (for example
+            // Hangfire storage is down). Record that, without the request's
+            // cancellation, so the log does not show a run that never existed.
+            logger.LogError(ex,
+                "Quarterly report {Quarter} for tenant {TenantId} requested by {Actor} could not be queued",
+                reportingQuarter, tenantId, actor);
+            await TryAuditEnqueueFailureAsync(tenantId, reportingQuarter, actor, ex);
+            throw;
+        }
+
+        logger.LogInformation(
+            "Quarterly report {Quarter} for tenant {TenantId} queued as job {JobId} by {Actor}",
+            reportingQuarter, tenantId, jobId, actor);
+
+        // Links the entry to GET runs/{jobId}. Not cancelled with the request
+        // and not fatal: the run is queued, and the entry already records the
+        // trigger. A failure is logged with the job id so the run stays traceable.
+        try
+        {
+            await auditLogs.SetDetailAsync(audit.Id, $"{reportingQuarter} job {jobId}", CancellationToken.None);
         }
         catch (Exception ex)
         {
             logger.LogError(ex,
-                "Quarterly report {Quarter} for tenant {TenantId} was queued as job {JobId} by {Actor} but the audit entry was not saved",
-                reportingQuarter, tenantId, jobId, User.FindFirstValue(ClaimTypes.NameIdentifier));
-            throw;
+                "Quarterly report {Quarter} for tenant {TenantId} was queued as job {JobId} but its audit entry was not updated with the job id",
+                reportingQuarter, tenantId, jobId);
         }
 
         return AcceptedAtAction(
             nameof(GetRun),
             new { jobId },
             new QuarterlyReportTriggerResponse(tenant.Key, reportingQuarter.ToString(), jobId));
+    }
+
+    private AuditLog NewAudit(int tenantId, string action, string detail, string? actor) => new()
+    {
+        TenantId = tenantId,
+        Action = action,
+        Detail = detail,
+        ActorSubject = actor,
+        OccurredAtUtc = timeProvider.GetUtcNow(),
+    };
+
+    /// <summary>Best effort: a failure here must not hide the original exception.</summary>
+    private async Task TryAuditEnqueueFailureAsync(
+        int tenantId, ReportingQuarter quarter, string? actor, Exception cause)
+    {
+        try
+        {
+            await auditLogs.AddAsync(NewAudit(
+                tenantId, AuditActions.TriggerQuarterlyInvoiceReportFailed,
+                $"{quarter} not queued: {cause.GetType().Name}", actor), CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex,
+                "The failed-trigger audit entry for {Quarter}, tenant {TenantId} was not saved", quarter, tenantId);
+        }
     }
 
     /// <summary>

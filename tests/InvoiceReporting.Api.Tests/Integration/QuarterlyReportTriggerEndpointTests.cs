@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using Hangfire;
 using Hangfire.States;
 using InvoiceReporting.Api.Controllers;
+using InvoiceReporting.Api.Data;
 using InvoiceReporting.Api.Data.Repositories;
 using InvoiceReporting.Api.Domain;
 using InvoiceReporting.Api.Reporting;
@@ -121,18 +122,16 @@ public sealed class QuarterlyReportTriggerEndpointTests : IClassFixture<InvoiceR
     }
 
     /// <summary>
-    /// The audit save fails after the job is queued. The caller gets a 500, and
-    /// the lost entry is logged with the job id so the queued run can be traced.
+    /// The audit save fails. Nothing is queued, so a privileged action never
+    /// runs without a record.
     /// </summary>
     [Fact]
-    public async Task Trigger_WhenTheAuditSaveFailsAfterQueuing_Returns500_AndLogsTheJobId()
+    public async Task Trigger_WhenTheAuditSaveFails_Returns500_AndQueuesNothing()
     {
-        var logger = new CapturingLogger<QuarterlyReportAdminController>();
         using var app = _app.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
         {
             services.RemoveAll<IAuditLogRepository>();
             services.AddScoped<IAuditLogRepository, ThrowingAuditLogRepository>();
-            services.AddSingleton<ILogger<QuarterlyReportAdminController>>(logger);
         }));
         using var client = app.CreateClient();
 
@@ -141,8 +140,53 @@ public sealed class QuarterlyReportTriggerEndpointTests : IClassFixture<InvoiceR
         await Assert.ThrowsAsync<InvalidOperationException>(() => client.SendAsync(
             Trigger(2018, 3, TestData.TenantAKey, HttpRequestBuilder.NewSubject(), roles: AppRoles.PlatformAdmin)));
 
-        var queued = Assert.Single(_jobs.Created);
-        Assert.Equal(typeof(QuarterlyReportJob), queued.Type);
+        Assert.Empty(_jobs.Created);
+    }
+
+    /// <summary>
+    /// Enqueue throws after the audit entry is saved. A second entry records
+    /// that no run exists, and the original exception still reaches the caller.
+    /// </summary>
+    [Fact]
+    public async Task Trigger_WhenQueuingFails_AuditsTheFailure_AndRethrows()
+    {
+        _jobs.FailWith = new InvalidOperationException("Storage unavailable.");
+        using var client = _app.CreateClient();
+        var subject = HttpRequestBuilder.NewSubject();
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => client.SendAsync(
+            Trigger(2018, 4, TestData.TenantAKey, subject, roles: AppRoles.PlatformAdmin)));
+
+        Assert.Equal("Storage unavailable.", ex.Message);
+        var audits = (await AuditsBySubjectAsync(subject)).OrderBy(a => a.Id).ToList();
+        Assert.Equal(2, audits.Count);
+        Assert.Equal(AuditActions.TriggerQuarterlyInvoiceReport, audits[0].Action);
+        Assert.Equal(AuditActions.TriggerQuarterlyInvoiceReportFailed, audits[1].Action);
+        Assert.Equal("2018-Q4 not queued: InvalidOperationException", audits[1].Detail);
+    }
+
+    /// <summary>
+    /// The job is queued and the entry saved, but adding the job id to the
+    /// entry fails. The caller still gets the 202, and the failure is logged with the job id.
+    /// </summary>
+    [Fact]
+    public async Task Trigger_WhenTheJobIdCannotBeAddedToTheAudit_StillReturns202_AndLogsTheJobId()
+    {
+        var logger = new CapturingLogger<QuarterlyReportAdminController>();
+        using var app = _app.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.RemoveAll<IAuditLogRepository>();
+            services.AddScoped<IAuditLogRepository>(sp => new DetailUpdateFailingAuditLogRepository(
+                new AuditLogRepository(sp.GetRequiredService<ReportingDbContext>(), sp.GetRequiredService<ILogger<AuditLogRepository>>())));
+            services.AddSingleton<ILogger<QuarterlyReportAdminController>>(logger);
+        }));
+        using var client = app.CreateClient();
+        var subject = HttpRequestBuilder.NewSubject();
+
+        var response = await client.SendAsync(Trigger(2018, 1, TestData.TenantAKey, subject, roles: AppRoles.PlatformAdmin));
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.Equal("2018-Q1", Assert.Single(await AuditsBySubjectAsync(subject)).Detail);
         var error = Assert.Single(logger.Entries, e => e.Level == LogLevel.Error);
         Assert.Equal("1", error.State["JobId"]);
     }
@@ -155,8 +199,27 @@ public sealed class QuarterlyReportTriggerEndpointTests : IClassFixture<InvoiceR
         public Task AddAsync(AuditLog entry, CancellationToken cancellationToken) =>
             throw new InvalidOperationException("Database unavailable.");
 
+        public Task SetDetailAsync(long id, string detail, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("Database unavailable.");
+
         public Task<bool> TryAddUniqueAsync(AuditLog entry, CancellationToken cancellationToken) =>
             throw new InvalidOperationException("Database unavailable.");
+    }
+
+    /// <summary>Saves entries normally but cannot update one, like a database that drops after the first write.</summary>
+    private sealed class DetailUpdateFailingAuditLogRepository(AuditLogRepository inner) : IAuditLogRepository
+    {
+        public Task<bool> ExistsAsync(int tenantId, string action, string detail, CancellationToken cancellationToken) =>
+            inner.ExistsAsync(tenantId, action, detail, cancellationToken);
+
+        public Task AddAsync(AuditLog entry, CancellationToken cancellationToken) =>
+            inner.AddAsync(entry, cancellationToken);
+
+        public Task SetDetailAsync(long id, string detail, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("Database unavailable.");
+
+        public Task<bool> TryAddUniqueAsync(AuditLog entry, CancellationToken cancellationToken) =>
+            inner.TryAddUniqueAsync(entry, cancellationToken);
     }
 
     [Fact]
