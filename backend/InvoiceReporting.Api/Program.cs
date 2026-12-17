@@ -20,7 +20,7 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddControllers();
 builder.Services.AddProblemDetails();
-builder.Services.AddOpenApi();
+builder.Services.AddOpenApi(options => options.AddDocumentTransformer<BearerSecuritySchemeTransformer>());
 
 builder.Services.AddDbContext<ReportingDbContext>(options =>
     options.UseSqlServer(builder.Configuration.GetConnectionString("Reporting")));
@@ -29,7 +29,7 @@ builder.Services.AddHangfire(configuration => configuration
     .UseSimpleAssemblyNameTypeSerializer()
     .UseRecommendedSerializerSettings()
     .UseSqlServerStorage(builder.Configuration.GetConnectionString("Hangfire")));
-builder.Services.AddHangfireServer();
+builder.Services.AddHangfireServer(options => options.Queues = ReportQueue.ServerQueues);
 
 // Quarterly report jobs, email sending and their settings (see QuarterlyReportingSetup).
 builder.Services.AddQuarterlyReporting(builder.Configuration);
@@ -131,6 +131,8 @@ app.UseForwardedHeaders();
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
+    // Swagger UI at /swagger, reading the document that MapOpenApi serves.
+    app.UseSwaggerUI(options => options.SwaggerEndpoint("/openapi/v1.json", "InvoiceReporting API v1"));
 
     await using var scope = app.Services.CreateAsyncScope();
     var db = scope.ServiceProvider.GetRequiredService<ReportingDbContext>();

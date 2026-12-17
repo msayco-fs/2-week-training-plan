@@ -9,8 +9,16 @@ public sealed class FakeBackgroundJobClient : IBackgroundJobClient
 {
     public List<Job> Created { get; } = [];
 
+    /// <summary>When set, <see cref="Create"/> throws it instead of queuing.</summary>
+    public Exception? FailWith { get; set; }
+
     public string Create(Job job, IState state)
     {
+        if (FailWith is not null)
+        {
+            throw FailWith;
+        }
+
         Created.Add(job);
         return Created.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }

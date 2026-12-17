@@ -15,6 +15,50 @@ public static class DevelopmentDataSeeder
 
         // Separate check, so databases created before users existed get them too.
         await SeedUsersAsync(db, cancellationToken);
+
+        // Same reason: databases seeded earlier still get the November invoices.
+        await SeedNovemberInvoicesAsync(db, cancellationToken);
+    }
+
+    private const int NovemberInvoicesPerTenant = 20;
+
+    private static async Task SeedNovemberInvoicesAsync(ReportingDbContext db, CancellationToken cancellationToken)
+    {
+        var novemberStart = new DateOnly(2026, 11, 1);
+        var decemberStart = new DateOnly(2026, 12, 1);
+
+        // (tenant key, first customer number, amount base): fixed values, so
+        // the data is the same on every machine.
+        var plans = new (string Key, int FirstNumber, decimal AmountBase)[]
+        {
+            ("dealer-alpha", 4, 150m),
+            ("dealer-bravo", 103, 400m),
+        };
+
+        foreach (var (key, firstNumber, amountBase) in plans)
+        {
+            var tenant = await db.Tenants.SingleOrDefaultAsync(t => t.Key == key, cancellationToken);
+            if (tenant is null
+                || await db.Invoices.AnyAsync(
+                    i => i.TenantId == tenant.Id && i.IssuedDate >= novemberStart && i.IssuedDate < decemberStart,
+                    cancellationToken))
+            {
+                continue;
+            }
+
+            for (var n = 0; n < NovemberInvoicesPerTenant; n++)
+            {
+                db.Invoices.Add(new Invoice
+                {
+                    Tenant = tenant,
+                    CustomerName = $"Sample Customer {firstNumber + n:000}",
+                    Amount = amountBase + (n * 37.25m),
+                    IssuedDate = novemberStart.AddDays(n),
+                });
+            }
+        }
+
+        await db.SaveChangesAsync(cancellationToken);
     }
 
     private static async Task SeedUsersAsync(ReportingDbContext db, CancellationToken cancellationToken)
