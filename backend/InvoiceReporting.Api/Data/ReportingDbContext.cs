@@ -7,6 +7,9 @@ public sealed class ReportingDbContext(DbContextOptions<ReportingDbContext> opti
 {
     public const int TenantKeyMaxLength = 32;
 
+    /// <summary>Unique index allowing one "generated" audit entry per tenant and quarter.</summary>
+    public const string QuarterlyReportGeneratedIndexName = "IX_AuditLogs_QuarterlyReportGenerated";
+
     public DbSet<Tenant> Tenants => Set<Tenant>();
 
     public DbSet<Invoice> Invoices => Set<Invoice>();
@@ -43,7 +46,7 @@ public sealed class ReportingDbContext(DbContextOptions<ReportingDbContext> opti
             // quarterly reports. CustomerName and Amount are included so SQL
             // Server answers the report query from this index alone (an index
             // seek, already in date order). Without them it scans and sorts the
-            // whole table for every tenant. SQLite ignores the INCLUDE.
+            // whole table for every tenant.
             invoice.HasIndex(i => new { i.TenantId, i.IssuedDate })
                 .IncludeProperties(i => new { i.CustomerName, i.Amount });
         });
@@ -53,6 +56,19 @@ public sealed class ReportingDbContext(DbContextOptions<ReportingDbContext> opti
             audit.Property(a => a.Action).HasMaxLength(64);
             audit.Property(a => a.Detail).HasMaxLength(64);
             audit.Property(a => a.ActorSubject).HasMaxLength(128);
+
+            // At most one "generated" entry per tenant and quarter, so two
+            // report runs at once cannot both record the quarter. Other
+            // actions may repeat. Plain quotes: the filter is stored in the
+            // migration as written, so changing it means a new migration.
+            audit.HasIndex(a => new { a.TenantId, a.Action, a.Detail })
+                .IsUnique()
+                .HasFilter($"[Action] = '{AuditActions.GenerateQuarterlyInvoiceReport}'")
+                .HasDatabaseName(QuarterlyReportGeneratedIndexName);
+
+            // Kept on purpose: the index above is filtered, so it cannot serve
+            // the tenant foreign key, but EF would otherwise drop this one.
+            audit.HasIndex(a => a.TenantId);
             audit.HasOne(a => a.Tenant)
                 .WithMany()
                 .HasForeignKey(a => a.TenantId)

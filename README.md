@@ -48,7 +48,7 @@ day-03-threat-model.md            STRIDE-lite threat model and repository sweep
 | .NET SDK / target framework | 10.0.401 / `net10.0` |
 | ASP.NET Core, EF Core, JwtBearer, Mvc.Testing | 10.0.13 |
 | Database provider (app) | SQL Server (`Microsoft.EntityFrameworkCore.SqlServer`) |
-| Database provider (tests) | SQLite in-memory (`Microsoft.EntityFrameworkCore.Sqlite`) |
+| Database provider (tests) | SQL Server 2022 in Docker, via Testcontainers (`Testcontainers.MsSql`) |
 | xUnit | 2.9.3 |
 | Node.js / npm | 24.x / 11.19.0 |
 | Angular / Angular CLI | 22.2 |
@@ -284,6 +284,116 @@ authenticated), `403` (not allowed to access that tenant, empty body), `404`
 exceeded; `RateLimiting:PerCaller` defaults to 60 requests per minute per
 subject).
 
+#### Run a quarterly report now (administrators)
+
+`POST /api/admin/quarterly-reports/{year}/{quarter}`
+
+Queues one tenant's quarterly report as a Hangfire job and returns at once.
+The job builds the CSV and then queues its emails, with the same retries as a
+scheduled run. A quarter that was already reported is not built again; only
+its emails are queued again (people who already got the email are skipped).
+
+| Input | Where | Rules |
+| --- | --- | --- |
+| `year`, `quarter` | path | Year 2000–2100, quarter 1–4. |
+| `X-Dealer-Id` | header | Required. Tenant key, same rules as above. |
+| `Authorization` | header | Required. `Bearer <JWT>` with the `PlatformAdmin` role. |
+
+Two checks, both required: the `PlatformAdmin` role (`[Authorize(Roles = ...)]`),
+then the same `TenantAccess` policy as the monthly report. A standard user
+gets `403`, even for their own tenant. Each call is audited as
+`TriggerQuarterlyInvoiceReport` with the caller's subject.
+
+`202 Accepted`: `{ "tenantKey": "dealer-alpha", "quarter": "2026-Q3", "jobId": "8812" }`,
+with a `Location` header pointing to the run's status URL (below). The trigger
+is audited before the job is queued, so a run that later fails is still
+traceable to the administrator.
+
+Errors: `400` (bad year, quarter or tenant header), `401`, `403`, `404`
+(unknown tenant), `429`.
+
+The request only queues the run, so a slow quarter never hits a proxy or
+client timeout, and closing the connection does not stop a run that is already
+queued. To stop one, delete the job in the Hangfire dashboard. A host shutdown
+cancels a running job; Hangfire runs it again after the restart. Two triggers
+for the same quarter queue two jobs. That is safe: the audit log's unique
+index lets only one of them record the quarter, and the other finishes as
+`AlreadyGenerated`.
+
+`GET /api/admin/quarterly-reports/runs/{jobId}` returns the run's state:
+
+`200 OK`: `{ "jobId": "8812", "tenantKey": "dealer-alpha", "quarter": "2026-Q3", "state": "Succeeded", "result": "Generated" }`
+
+- `state` is Hangfire's state name: `Enqueued`, `Processing`, `Scheduled`
+  (failed, waiting for its next retry), `Succeeded`, `Failed` (retries used
+  up) or `Deleted`.
+- `result` is `Generated` or `AlreadyGenerated` once the run has succeeded,
+  otherwise `null`.
+
+Same inputs and checks as the trigger: `X-Dealer-Id` and the `PlatformAdmin`
+role are required, then the `TenantAccess` policy. It returns `404` for an
+unknown job id, a job that is not a quarterly report run, or another tenant's
+run, so a job id never reveals other jobs. Polling counts toward the rate limit.
+
+The Hangfire dashboard's **Trigger now** is a second way to run the job. It
+needs a `PlatformAdmin` caller too (no per-tenant check: the dashboard covers
+every tenant); see the dashboard note under
+[Quarterly report emails](#quarterly-report-emails).
+
+#### Async and cancellation: what stays synchronous
+
+The report pipeline is async from end to end. Every report run is a Hangfire
+job, and Hangfire's shutdown token reaches every database query, the CSV write, the zip, the provider lookup and the
+send. The invoices are streamed (`IAsyncEnumerable<InvoiceSummary>` read with
+`await foreach`): each row goes from the query straight to the CSV file, so a
+large quarter is never held in memory. The database query stays open while
+the file is written.
+
+The backend build fails on blocking async code. Rules from
+`Microsoft.VisualStudio.Threading.Analyzers` are set to errors in the API's
+`.csproj`: VSTHRD002 (`.Result`, `.Wait()`, `Task.WaitAll`/`WaitAny`,
+`GetAwaiter().GetResult()`), VSTHRD100 (`async void`) and VSTHRD103 (a sync
+call inside an async method where an async version exists).
+`Microsoft.CodeAnalysis.BannedApiAnalyzers` bans `Task.Run` and `TaskFactory`
+through `backend/InvoiceReporting.Api/BannedSymbols.txt` (error RS0030). These
+rules check types, not names, so renamed variables and calls split across
+lines are still caught.
+
+A few calls stay synchronous on purpose. .NET has no async version of them,
+and wrapping them in `Task.Run` would only move the wait to another thread.
+Each one is a single metadata operation on the local disk, not a data
+transfer:
+
+| Call | Where | Why it is acceptable |
+| --- | --- | --- |
+| `Directory.CreateDirectory` | `QuarterlyReportCsvWriter`, `FailedReportEmailLogFile` | Returns at once when the folder exists, which is every run after the first. |
+| `File.Move(temp, path, overwrite: true)` | `QuarterlyReportCsvWriter` | A rename on the same volume. It is what makes the report replace atomic. |
+| `File.Delete` | `QuarterlyReportCsvWriter` (temp cleanup, stale temp files after each schedule run), `FailedReportEmailLogFile` (retention) | Cleanup only. Failures are ignored and retried on the next run or day. |
+| `Directory.EnumerateFiles`, `FileInfo` | `QuarterlyReportCsvWriter.DeleteStaleTempFiles` | Lists one folder once per quarter to find stale temp files. |
+| `IMonitoringApi` (processing, scheduled, enqueued jobs) | `HangfireQuarterlyReportActivity` | Hangfire's API is synchronous. Read once every 5 minutes, only while the cleanup waits. |
+| `IMonitoringApi.JobDetails` | `HangfireQuarterlyReportActivity.FindRun` (admin run status) | Hangfire's API is synchronous. One read of one job per status request. |
+| `File.Exists` | `QuarterlyReportEmailJob` | Checks the CSV is there before claiming the email. |
+| `File.GetLastWriteTime` | `QuarterlyReportZip` | Sets the zip entry's date. |
+| `new FileInfo(path).Length` | `QuarterlyReportEmailJob` | Only in the "too large" log message. |
+| `File.WriteAllText` probe | `FailedReportEmailLogFile.CheckDirectory` | Runs once at startup, before any request or job. |
+| `IBackgroundJobClient.Enqueue` | Scheduler, report job, email job | Hangfire's API is synchronous. It writes one job row to Hangfire's storage. |
+
+The `CancellationToken.None` uses in `backend/` are also intentional:
+
+- **Hangfire placeholders** in `Enqueue(...)` and the recurring job: Hangfire
+  replaces them with its shutdown token when the job runs.
+- **SMTP `DisconnectAsync` after the server accepted the email**: a failed
+  QUIT must not undo a send.
+
+Cleanup in `QuarterlyReportEmailJob` that must outlive the job's token
+(freeing an email claim after a failure or a cancel, marking an email sent,
+failure audit writes and their duplicate check) uses its own 10-second token
+(`QuarterlyReportEmailJob.CleanupTimeout`) instead of the job's token or
+`CancellationToken.None`. It runs while the job is stopping, but a stuck
+database cannot hold up shutdown. Freeing a claim never throws, so the
+original error or cancellation reaches Hangfire; a claim that could not be
+freed is taken over once its lease ends.
+
 ### Quarterly report emails
 
 After `QuarterlyReportJob` writes a tenant's CSV, `QuarterlyReportEmailJob`
@@ -323,9 +433,18 @@ To check the emails by hand:
    `quarterly-report.<quarter>.t<tenant>.u<user>@...`.
 4. Trigger the job again. No new emails should arrive.
 
-In Development the Hangfire dashboard accepts any caller, so it works through
-Docker's port mapping. Compose publishes the port on `127.0.0.1` only. In
-every other environment the dashboard accepts local requests only.
+The dashboard can trigger and delete jobs for every tenant. By default it
+needs both a request from the same machine and an authenticated caller with
+the `PlatformAdmin` role (`401` without a token, `403` otherwise). The caller
+is authenticated with the app's JWT bearer scheme, so a browser must send the
+`Authorization` header (for example through a header-injecting extension or
+an authenticating reverse proxy).
+
+In Development, `appsettings.Development.json` sets
+`Hangfire:Dashboard:AllowAnyCallerInDevelopment` to `true`, so the dashboard
+accepts any caller and works through Docker's port mapping. Compose publishes
+the port on `127.0.0.1` only. Set it to `false` to test the admin check
+locally. The setting is ignored outside Development.
 
 #### Settings
 
@@ -380,6 +499,7 @@ How failures are handled:
 | No answer from Mailjet (the email may have gone out) | The claim is kept. After 5 minutes a retry asks Mailjet whether the email was sent, and sends only if it was not |
 | The CSV is missing | Retried, in case the report job is still writing it. The last retry is recorded as failed (`retries-exhausted:csv-missing`) |
 | Another job is still sending the same email | Retried later. The last retry is recorded as failed (`retries-exhausted:in-progress`) |
+| The job is stopped (server shutdown) | Not a failure: nothing is audited or logged as failed, and Hangfire runs the job again. Stopped before sending, the claim is freed. Stopped mid-send, the claim is kept, as for no answer above |
 
 #### Sending domain: SPF, DKIM and DMARC
 
@@ -521,7 +641,9 @@ The front end is the unchanged Angular starter. It does not call the API yet.
 
 ## Build, lint and test
 
-These are the same commands CI runs.
+These are the same commands CI runs. The backend tests need Docker running
+(Docker Desktop on Windows and macOS). The first run downloads the SQL Server
+image (about 1.5 GB).
 
 ```bash
 # Backend
@@ -556,12 +678,14 @@ dotnet test InvoiceReporting.slnx --filter "FullyQualifiedName~TenantAuthorizati
 
 ### Test database
 
-Integration tests use a private SQLite in-memory database per test class,
-created and seeded with fixed fictitious data. SQLite enforces foreign keys and
-unique indexes and runs real SQL. It does **not** check SQL Server behavior
-such as collation, `decimal(18,2)` precision or query plans. The SQL Server
-path, and the real JWT bearer path (including the `PlatformAdmin` role claim
-from `dotnet user-jwts --role`), were checked by hand against LocalDB.
+Integration tests run against SQL Server 2022 in a Docker container started by
+Testcontainers, the same image as `docker-compose.yml`. One container serves
+the whole test run, and each test class gets its own database, created by the
+real EF Core migrations and seeded with fixed fictitious data. So the tests
+check the same collation, `decimal(18,2)` precision, filtered unique index and
+error numbers as production, and they fail if a migration breaks. The real JWT
+bearer path (including the `PlatformAdmin` role claim from
+`dotnet user-jwts --role`) was checked by hand.
 
 Tests authenticate with `TestAuthHandler`, not JWT bearer, so automated tests
 do not cover token validation or the JWT claim mapping.

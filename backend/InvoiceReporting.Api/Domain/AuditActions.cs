@@ -6,6 +6,12 @@ public static class AuditActions
 
     public const string GenerateQuarterlyInvoiceReport = "GenerateQuarterlyInvoiceReport";
 
+    /// <summary>A platform administrator ran a tenant's quarterly report by hand over the API.</summary>
+    public const string TriggerQuarterlyInvoiceReport = "TriggerQuarterlyInvoiceReport";
+
+    /// <summary>An administrator's trigger was audited but the job could not be queued, so no run exists.</summary>
+    public const string TriggerQuarterlyInvoiceReportFailed = "TriggerQuarterlyInvoiceReportFailed";
+
     public const string EmailQuarterlyInvoiceReport = "EmailQuarterlyInvoiceReport";
 
     /// <summary>
